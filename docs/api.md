@@ -12,8 +12,9 @@ http://[::1]:3000
 ## Authentication
 
 Most endpoints require authentication using an auth code.
-The auth code is specified in the `config.toml` file and must be provided in JSON requests.
+The auth code can be specified either in the `config.toml` file or via command line arguments.
 The configuration file is located in the same directory as the executable.
+Command line arguments take precedence over configuration file values.
 
 ## Endpoints
 
@@ -41,7 +42,7 @@ Register or update a device's IP address. The IP address is automatically captur
 }
 ```
 
-- `auth_code`: The authentication code (configured in `config.toml`)
+- `auth_code`: The authentication code (configured via CLI or `config.toml`)
 - `device_name`: A unique identifier for the device
 
 **Response:**
@@ -50,7 +51,7 @@ Register or update a device's IP address. The IP address is automatically captur
 
 **Error Response:**
 - Status: `401 Unauthorized`
-- Body: Empty
+- Body: `"Unauthorized access"`
 
 ### Get Device IP
 
@@ -66,7 +67,7 @@ Retrieve the IP address of a registered device. The server will check if the dev
 }
 ```
 
-- `auth_code`: The authentication code (configured in `config.toml`)
+- `auth_code`: The authentication code (configured via CLI or `config.toml`)
 - `device_name`: The identifier of the device
 
 **Response:**
@@ -77,12 +78,13 @@ Retrieve the IP address of a registered device. The server will check if the dev
 - Status: `401 Unauthorized` - Invalid authentication code
 - Status: `404 Not Found` - Device not found
 - Status: `410 Gone` - Device record has expired and was removed
+- Status: `500 Internal Server Error` - Server-side error
 
 ## Data Models
 
 ### Config
 
-Configuration loaded from `config.toml`:
+Configuration loaded from `config.toml` or CLI options:
 
 | Field       | Type    | Description                        |
 |-------------|---------|------------------------------------|
@@ -117,6 +119,7 @@ The API uses the following status codes:
 | 401  | Unauthorized - Invalid auth code |
 | 404  | Not Found - Device not found |
 | 410  | Gone - Device record expired |
+| 500  | Internal Server Error - General server error |
 
 ## Examples
 
@@ -142,9 +145,39 @@ curl -X POST http://[::1]:3000/get \
 curl http://[::1]:3000/
 ```
 
+## Command Line Options
+
+The server accepts command line arguments that override configuration file settings:
+
+```bash
+./ip_server [OPTIONS]
+```
+
+Options:
+- `-a, --auth-code <AUTH_CODE>`: Set authorization code
+- `-e, --expire-time <EXPIRE_TIME>`: Set timeout in seconds
+- `--save-config`: Save parameters to config file
+- `-h, --help`: Show help information
+- `-V, --version`: Show version information
+
+## Logging
+
+The server logs all operations to a `.log` file in the same directory as the executable. Each log entry contains:
+- Timestamp of the operation
+- Client IP address
+- Operation type (GET_IP or UPDATE_IP)
+- Detailed operation information
+
+Example log entry:
+```
+[2026-02-01 01:45:24] IP: ::1, Operation: UPDATE_IP, Details: Successfully updated IP for device: test_device, IP: ::1
+```
+
 ## Configuration & Deployment
 
 - The `config.toml` file is located in the same directory as the executable
 - Device records expire after the time specified in `expire_time` configuration (default: 24 hours)
 - Expired records are automatically removed when accessed
 - The system does not have rate limiting implemented
+- Command-line arguments take precedence over configuration file settings
+- The configuration and logging systems are self-contained within the executable's directory
