@@ -4,18 +4,22 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
+use chrono::{DateTime, Local};
 use clap::Parser;
 use dashmap::DashMap;
+use log::{info, warn};
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 初始化日志系统
+    env_logger::init();
+
     let args = Args::parse();
 
     // 获取可执行文件的目录路径
@@ -58,14 +62,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Arc::new(app_config);
     let map_device_info = Arc::new(DashMap::<String, DeviceInfo>::new());
 
+    let exe_dir = std::env::current_exe()?
+        .parent()
+        .ok_or("Unable to determine executable directory")?
+        .to_path_buf();
+    let log_file_path = exe_dir.join(".log").to_string_lossy().into_owned();
+
     let app_state = Arc::new(AppState {
         config,
         map_device_info,
+        log_file_path,
     });
 
     let app = Router::new()
         .route("/", get(handler_get_health))
-        .route("/get", post(handler_get_device_ip)) // 改为POST请求
+        .route("/get", post(handler_get_device_ip_with_addr)) // 改为POST请求
         .route("/update", post(handler_update_device_ip))
         .with_state(app_state);
     let listener = tokio::net::TcpListener::bind("[::1]:3000").await.unwrap();
@@ -81,18 +92,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn handler_get_health() -> String {
     "The server is running now.".to_string()
 }
-async fn handler_get_device_ip(
+async fn handler_get_device_ip_with_addr(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(app_state): State<Arc<AppState>>,
     Json(payload): Json<RequestBodyData>,
 ) -> Result<String, StatusCode> {
     // 验证授权码
     if payload.auth_code != app_state.config.auth_code {
+        log_operation(&app_state.log_file_path, &addr.ip().to_string(), "GET_IP", &format!("Unauthorized access attempt for device: {}", payload.device_name));
         return Err(StatusCode::UNAUTHORIZED);
     }
 
     // 获取设备信息
     let device_info = app_state.map_device_info.get(&payload.device_name);
     if device_info.is_none() {
+        log_operation(&app_state.log_file_path, &addr.ip().to_string(), "GET_IP", &format!("Device not found: {}", payload.device_name));
         return Err(StatusCode::NOT_FOUND);
     }
 
@@ -104,10 +118,12 @@ async fn handler_get_device_ip(
     if time_now_stamp - device_info.time_stamp > app_state.config.expire_time as u64 {
         // 超时，移除设备并返回错误
         app_state.map_device_info.remove(&payload.device_name);
+        log_operation(&app_state.log_file_path, &addr.ip().to_string(), "GET_IP", &format!("Request for device {} timed out", payload.device_name));
         return Err(StatusCode::GONE);
     }
 
     // 设备存在且未超时，返回IP地址
+    log_operation(&app_state.log_file_path, &addr.ip().to_string(), "GET_IP", &format!("Successfully retrieved IP for device: {}, IP: {}", payload.device_name, device_info.ipv6_addr));
     Ok(device_info.ipv6_addr.clone())
 }
 async fn handler_update_device_ip(
@@ -116,8 +132,12 @@ async fn handler_update_device_ip(
     Json(payload): Json<RequestBodyData>,
 ) -> Result<String, StatusCode> {
     if payload.auth_code != app_state.config.auth_code {
+        log_operation(&app_state.log_file_path, &addr.ip().to_string(), "UPDATE_IP", &format!("Unauthorized update attempt for device: {}", payload.device_name));
         return Err(StatusCode::UNAUTHORIZED);
     }
+
+    // 保存设备名以便后续使用
+    let device_name = payload.device_name.clone();
     let time_now = SystemTime::now();
     let time_stamp_now = time_now.duration_since(UNIX_EPOCH).unwrap().as_secs();
     let device_info = DeviceInfo {
@@ -127,7 +147,9 @@ async fn handler_update_device_ip(
 
     app_state
         .map_device_info
-        .insert(payload.device_name, device_info);
+        .insert(device_name.clone(), device_info);
+
+    log_operation(&app_state.log_file_path, &addr.ip().to_string(), "UPDATE_IP", &format!("Successfully updated IP for device: {}, IP: {}", device_name, addr.ip()));
     Ok("ok".to_string())
 }
 
@@ -157,6 +179,7 @@ struct Config {
 struct AppState {
     config: Arc<Config>,
     map_device_info: Arc<DashMap<String, DeviceInfo>>,
+    log_file_path: String,
 }
 
 #[derive(Clone)]
@@ -164,8 +187,31 @@ struct DeviceInfo {
     ipv6_addr: String,
     time_stamp: u64,
 }
+
 #[derive(Deserialize)]
 struct RequestBodyData {
     auth_code: String,
     device_name: String,
+}
+
+// 记录日志的辅助函数
+fn log_operation(log_file_path: &str, client_ip: &str, operation: &str, details: &str) {
+    let local_time: DateTime<Local> = Local::now();
+    let log_entry = format!("[{}] IP: {}, Operation: {}, Details: {}\n",
+                            local_time.format("%Y-%m-%d %H:%M:%S"), client_ip, operation, details);
+
+    if let Err(e) = append_to_log_file(log_file_path, &log_entry) {
+        eprintln!("Failed to write to log file: {}", e);
+    }
+}
+
+// 辅助函数：向日志文件追加内容
+fn append_to_log_file(log_file_path: &str, content: &str) -> std::io::Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_file_path)?;
+    file.write_all(content.as_bytes())?;
+    file.flush()?;
+    Ok(())
 }
