@@ -2,6 +2,7 @@ use axum::{
     Router,
     extract::{ConnectInfo, Json, State},
     http::StatusCode,
+    response::IntoResponse,
     routing::{get, post},
 };
 use chrono::{DateTime, Local};
@@ -14,18 +15,64 @@ use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+
+// 自定义错误类型
+#[derive(Error, Debug)]
+pub enum AppError {
+    #[error("IO error: {0}")]
+    IoError(#[from] std::io::Error),
+
+    #[error("TOML serialization error: {0}")]
+    TomlSerializationError(#[from] toml::ser::Error),
+
+    #[error("TOML deserialization error: {0}")]
+    TomlDeserializationError(#[from] toml::de::Error),
+
+    #[error("Configuration error: {0}")]
+    ConfigError(String),
+
+    #[error("Executable path error")]
+    ExecutablePathError,
+
+    #[error("Unauthorized access")]
+    Unauthorized,
+
+    #[error("Device not found")]
+    DeviceNotFound,
+
+    #[error("Device expired")]
+    DeviceExpired,
+
+    #[error("Log operation error: {0}")]
+    LogOperationError(String),
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> axum::response::Response {
+        let (status, error_message) = match self {
+            AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "Unauthorized access"),
+            AppError::DeviceNotFound => (StatusCode::NOT_FOUND, "Device not found"),
+            AppError::DeviceExpired => (StatusCode::GONE, "Device expired"),
+            _ => (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error"),
+        };
+
+        (status, error_message).into_response()
+    }
+}
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), AppError> {
     // 初始化日志系统
     env_logger::init();
 
     let args = Args::parse();
 
     // 获取可执行文件的目录路径
-    let exe_dir = std::env::current_exe()?
+    let exe_dir = std::env::current_exe()
+        .map_err(|_| AppError::ExecutablePathError)?
         .parent()
-        .ok_or("Unable to determine executable directory")?
+        .ok_or(AppError::ExecutablePathError)?
         .to_path_buf();
 
     let config_path = exe_dir.join("config.toml");
@@ -36,14 +83,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             auth_code: "basic_auth_code".to_string(),
             expire_time: 24 * 3600,
         };
-        let basic_config_str = toml::to_string(&basic_config).unwrap();
+        let basic_config_str = toml::to_string(&basic_config)
+            .map_err(AppError::TomlSerializationError)?;
         let mut file_config = File::create(&config_path)?;
-        file_config.write_all(&basic_config_str.into_bytes())?;
+        file_config.write_all(basic_config_str.as_bytes())?;
         basic_config
     } else {
         let file_config = File::open(&config_path)?;
         let config_str = io::read_to_string(file_config)?;
-        toml::from_str(&config_str)?
+        toml::from_str(&config_str).map_err(AppError::TomlDeserializationError)?
     };
 
     // 创建应用使用的配置，优先使用命令行参数，否则使用配置文件中的值
@@ -54,18 +102,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 如果指定了保存配置，则将当前使用的配置写入配置文件
     if args.save_config {
-        let updated_config_str = toml::to_string(&app_config).unwrap();
+        let updated_config_str = toml::to_string(&app_config)
+            .map_err(AppError::TomlSerializationError)?;
         let mut file_config = File::create(&config_path)?;
-        file_config.write_all(&updated_config_str.into_bytes())?;
+        file_config.write_all(updated_config_str.as_bytes())?;
     }
 
     let config = Arc::new(app_config);
     let map_device_info = Arc::new(DashMap::<String, DeviceInfo>::new());
 
-    let exe_dir = std::env::current_exe()?
-        .parent()
-        .ok_or("Unable to determine executable directory")?
-        .to_path_buf();
     let log_file_path = exe_dir.join(".log").to_string_lossy().into_owned();
 
     let app_state = Arc::new(AppState {
@@ -79,13 +124,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/get", post(handler_get_device_ip_with_addr)) // 改为POST请求
         .route("/update", post(handler_update_device_ip))
         .with_state(app_state);
-    let listener = tokio::net::TcpListener::bind("[::1]:3000").await.unwrap();
-    axum::serve(
+    let listener = tokio::net::TcpListener::bind("[::1]:3000").await
+        .map_err(|e| AppError::ConfigError(format!("Could not bind to address: {}", e)))?;
+    if let Err(e) = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .await
-    .unwrap();
+    .await {
+        eprintln!("Server error: {}", e);
+    }
     Ok(())
 }
 
@@ -96,18 +143,18 @@ async fn handler_get_device_ip_with_addr(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(app_state): State<Arc<AppState>>,
     Json(payload): Json<RequestBodyData>,
-) -> Result<String, StatusCode> {
+) -> Result<String, AppError> {
     // 验证授权码
     if payload.auth_code != app_state.config.auth_code {
         log_operation(&app_state.log_file_path, &addr.ip().to_string(), "GET_IP", &format!("Unauthorized access attempt for device: {}", payload.device_name));
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(AppError::Unauthorized);
     }
 
     // 获取设备信息
     let device_info = app_state.map_device_info.get(&payload.device_name);
     if device_info.is_none() {
         log_operation(&app_state.log_file_path, &addr.ip().to_string(), "GET_IP", &format!("Device not found: {}", payload.device_name));
-        return Err(StatusCode::NOT_FOUND);
+        return Err(AppError::DeviceNotFound);
     }
 
     let device_info = device_info.unwrap();
@@ -119,7 +166,7 @@ async fn handler_get_device_ip_with_addr(
         // 超时，移除设备并返回错误
         app_state.map_device_info.remove(&payload.device_name);
         log_operation(&app_state.log_file_path, &addr.ip().to_string(), "GET_IP", &format!("Request for device {} timed out", payload.device_name));
-        return Err(StatusCode::GONE);
+        return Err(AppError::DeviceExpired);
     }
 
     // 设备存在且未超时，返回IP地址
@@ -130,10 +177,10 @@ async fn handler_update_device_ip(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(app_state): State<Arc<AppState>>,
     Json(payload): Json<RequestBodyData>,
-) -> Result<String, StatusCode> {
+) -> Result<String, AppError> {
     if payload.auth_code != app_state.config.auth_code {
         log_operation(&app_state.log_file_path, &addr.ip().to_string(), "UPDATE_IP", &format!("Unauthorized update attempt for device: {}", payload.device_name));
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(AppError::Unauthorized);
     }
 
     // 保存设备名以便后续使用
